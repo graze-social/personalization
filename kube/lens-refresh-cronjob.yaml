@@ -59,6 +59,12 @@ spec:
                 # them on the queue at once — see bin/refresh.rs.
                 - name: LENS_REFRESH_SPREAD_SECONDS
                   value: "14400"
+                # The TTL the builder writes blobs with — keep equal to
+                # LENS_SET_TTL_SECONDS in lens-builder-deployment.yaml. The refresh
+                # reads a blob's age off its remaining TTL to tell whether it was
+                # read since it was built; unread blobs are not refreshed.
+                - name: LENS_SET_TTL_SECONDS
+                  value: "604800"
                 # ClickHouse workload user. Explicit env beats the CLICKHOUSE_USER /
                 # CLICKHOUSE_PASSWORD that envFrom app-secrets also supplies.
                 - name: CLICKHOUSE_USER

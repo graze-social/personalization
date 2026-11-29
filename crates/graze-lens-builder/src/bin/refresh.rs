@@ -11,6 +11,25 @@
 //! active viewer would make this job the biggest source of build load in the
 //! system for blobs nobody asked for; refreshing what is published keeps the
 //! cost proportional to actual use.
+//!
+//! # Only blobs somebody read
+//!
+//! "Already exists" turned out not to mean "in use". A rebuild is a `SET EX`,
+//! which re-arms the 7-day TTL and resets the key's LRU clock, so a blob this
+//! job refreshes every night can never lapse and never looks idle to Valkey's
+//! `volatile-lru` — whether or not its reader ever came back. Measured on prod
+//! 2026-11-29: 229k `community` blobs at ~207 KB each held 44 GiB of the lens
+//! Valkey's 79 GiB, 84.5% of them untouched since that night's rebuild, with
+//! the instance pinned at maxmemory and evicting ~30 keys/s — small quiet keys
+//! (the `ar:` author index, the like graph's day buckets) long before their
+//! own TTLs.
+//!
+//! So a blob is refreshed only if it was read since it was last built; see
+//! [`read_since_build`]. One nobody read is left alone: it goes idle, and
+//! either the TTL or the LRU takes it, which is the garbage collection the
+//! TTL was always meant to be. If its reader returns first they get the blob
+//! as it was built, that read makes it eligible again, and the next run
+//! rebuilds it. `LENS_REFRESH_SKIP_UNREAD=false` restores the old behaviour.
 
 use anyhow::Context;
 use deadpool_redis::redis::AsyncCommands;
@@ -75,22 +94,74 @@ async fn main() -> anyhow::Result<()> {
     let spread = std::time::Duration::from_secs(env_u64("LENS_REFRESH_SPREAD_SECONDS", 4 * 3600));
     let limit = env_u64("LENS_REFRESH_LIMIT", 0) as usize;
     let viewers: Vec<String> = conn.smembers(ACTIVE_KEY).await.context("lens:active")?;
+    let skip_unread = env_bool("LENS_REFRESH_SKIP_UNREAD", true);
+    // Must be the TTL the builder writes blobs with (its LENS_SET_TTL_SECONDS):
+    // a blob's age is read off how much of that TTL is left.
+    let set_ttl = env_u64("LENS_SET_TTL_SECONDS", 604_800) as i64;
     // Count first, so the pace is right from the first enqueue rather than
     // discovered at the end.
     let mut work: Vec<(String, &'static str)> = Vec::new();
+    let mut unread = [0usize; FACETS.len()];
+    let mut state_read_failed = false;
     'count: for viewer in &viewers {
+        // One round trip per viewer. Neither command counts as a read: TTL and
+        // OBJECT IDLETIME leave the key's LRU clock alone, as EXISTS did.
+        let mut pipe = deadpool_redis::redis::pipe();
         for facet in FACETS {
-            let exists: bool = conn
-                .exists(format!("lens:v2:{facet}:{viewer}"))
-                .await
-                .unwrap_or(false);
-            if exists {
-                work.push((viewer.clone(), facet));
-                if limit > 0 && work.len() >= limit {
-                    break 'count;
+            let key = format!("lens:v2:{facet}:{viewer}");
+            pipe.cmd("TTL").arg(&key);
+            pipe.cmd("OBJECT").arg("IDLETIME").arg(&key);
+        }
+        // If the pipeline fails as a whole (OBJECT IDLETIME is an error under
+        // an LFU policy, and one error reply fails the lot), fall back to what
+        // this job did before: refresh whatever exists. Not knowing must cost a
+        // rebuild, never a reader's freshness.
+        let replies: Vec<deadpool_redis::redis::Value> = match pipe.query_async(&mut conn).await {
+            Ok(replies) => replies,
+            Err(e) => {
+                if !state_read_failed {
+                    warn!(viewer, error = %e, "blob state read failed; refreshing whatever exists");
+                    state_read_failed = true;
                 }
+                let mut exists = Vec::with_capacity(FACETS.len() * 2);
+                for facet in FACETS {
+                    let found: bool = conn
+                        .exists(format!("lens:v2:{facet}:{viewer}"))
+                        .await
+                        .unwrap_or(false);
+                    exists.push(deadpool_redis::redis::Value::Int(if found {
+                        -1
+                    } else {
+                        -2
+                    }));
+                    exists.push(deadpool_redis::redis::Value::Nil);
+                }
+                exists
+            }
+        };
+        for (i, facet) in FACETS.iter().enumerate() {
+            let ttl = replies.get(2 * i).and_then(as_int);
+            let idle = replies.get(2 * i + 1).and_then(as_int);
+            // -2 is "no such key": never built, expired or evicted. Not ours to
+            // create; the serve path enqueues it when somebody asks.
+            if ttl.is_none_or(|t| t == -2) {
+                continue;
+            }
+            if skip_unread && !read_since_build(ttl, idle, set_ttl) {
+                unread[i] += 1;
+                continue;
+            }
+            work.push((viewer.clone(), facet));
+            if limit > 0 && work.len() >= limit {
+                break 'count;
             }
         }
+    }
+    for (facet, skipped) in FACETS.iter().zip(unread) {
+        info!(
+            facet,
+            skipped, "blobs not read since their last build; left to lapse"
+        );
     }
     let pace = if work.is_empty() {
         std::time::Duration::ZERO
@@ -175,6 +246,54 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Slack on the read test, in seconds. TTL and idle time are whole seconds
+/// taken from two clocks, so an unread blob can appear to have been idle a
+/// second or two less than it has existed. The price is that a read in the
+/// first half minute after a build does not count.
+const READ_SLACK_SECONDS: i64 = 30;
+
+/// Whether a blob has been read since the builder last wrote it.
+///
+/// The builder writes with `SET EX set_ttl`, so `set_ttl - ttl` is how long ago
+/// that was, and nothing else re-arms a v2 blob's TTL. The same write resets
+/// the key's idle clock, after which only a real read (`GET`, from the serve
+/// path) resets it again. So a blob nobody read has been idle exactly as long
+/// as it has existed, and one that was read has been idle for less.
+///
+/// Every doubtful case answers `true`: no TTL at all, more TTL left than the
+/// builder would have set (a different `LENS_SET_TTL_SECONDS` on the builder),
+/// or no idle time to go on. Being wrong that way costs one rebuild; being
+/// wrong the other way leaves an active reader's lens to go stale.
+fn read_since_build(ttl: Option<i64>, idle: Option<i64>, set_ttl: i64) -> bool {
+    let (Some(ttl), Some(idle)) = (ttl, idle) else {
+        return true;
+    };
+    if ttl < 0 || ttl > set_ttl || idle < 0 {
+        return true;
+    }
+    let age = set_ttl - ttl;
+    idle + READ_SLACK_SECONDS < age
+}
+
+fn as_int(value: &deadpool_redis::redis::Value) -> Option<i64> {
+    match value {
+        deadpool_redis::redis::Value::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// A boolean env var: `false`, `0`, `no` and `off` are false, anything else
+/// set is true, and unset or empty is the default.
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        ),
+        None => default,
+    }
+}
+
 /// A numeric env var, or its default when unset, empty or unparseable.
 fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -182,4 +301,51 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .filter(|v| !v.is_empty())
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WEEK: i64 = 604_800;
+
+    #[test]
+    fn an_unread_blob_has_been_idle_as_long_as_it_has_existed() {
+        // Built 20h ago, idle 20h: nobody has read it.
+        assert!(!read_since_build(Some(WEEK - 72_000), Some(72_000), WEEK));
+        // The two clocks disagreeing by a second either way changes nothing.
+        assert!(!read_since_build(Some(WEEK - 72_000), Some(71_999), WEEK));
+        assert!(!read_since_build(Some(WEEK - 72_000), Some(72_001), WEEK));
+        // Skipped last night too: two days old, two days idle.
+        assert!(!read_since_build(Some(WEEK - 172_800), Some(172_800), WEEK));
+    }
+
+    #[test]
+    fn a_read_at_any_point_after_the_build_counts() {
+        // Built 20h ago, read an hour ago.
+        assert!(read_since_build(Some(WEEK - 72_000), Some(3_600), WEEK));
+        // Built 20h ago, read once, a minute after the build.
+        assert!(read_since_build(Some(WEEK - 72_000), Some(71_940), WEEK));
+        // Skipped for two nights, then its reader came back.
+        assert!(read_since_build(Some(WEEK - 172_800), Some(600), WEEK));
+    }
+
+    #[test]
+    fn anything_doubtful_is_refreshed() {
+        // No reply, or not a number.
+        assert!(read_since_build(None, Some(10), WEEK));
+        assert!(read_since_build(Some(WEEK - 72_000), None, WEEK));
+        // A key with no TTL (-1): not written by the builder as we know it.
+        assert!(read_since_build(Some(-1), Some(72_000), WEEK));
+        // More TTL left than we think the builder sets: our set_ttl is wrong.
+        assert!(read_since_build(Some(WEEK + 1), Some(72_000), WEEK));
+    }
+
+    #[test]
+    fn replies_that_are_not_integers_are_unknown() {
+        use deadpool_redis::redis::Value;
+        assert_eq!(as_int(&Value::Int(42)), Some(42));
+        assert_eq!(as_int(&Value::Nil), None);
+        assert_eq!(as_int(&Value::BulkString(b"42".to_vec())), None);
+    }
 }

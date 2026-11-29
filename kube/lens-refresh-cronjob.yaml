@@ -38,7 +38,7 @@ spec:
               # `d-9788abaeb43a` is the 2026-09-30 AWS-cutover mirror of the DOCR image
               # sha256:9788abae...; it still resolves to that digest. graze/personalization tags
               # are MUTABLE on ECR, so pin by @sha256 when this next moves.
-              image: 715841359524.dkr.ecr.us-west-2.amazonaws.com/graze/personalization:d-9788abaeb43a
+              image: 715841359524.dkr.ecr.us-west-2.amazonaws.com/graze/personalization@sha256:182fd65174e4b0e88e2bf71828fa1401c7705155dc1a68ca39df5f53b4f6caf8
               command: ["/app/graze-lens-refresh"]
               resources:
                 requests:

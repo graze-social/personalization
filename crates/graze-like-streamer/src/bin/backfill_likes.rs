@@ -11,11 +11,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use serde::Deserialize;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, error, info, warn, Level};
 use tracing_subscriber::EnvFilter;
@@ -105,6 +107,8 @@ struct BackfillConfig {
     end_cursor: i64,
     dry_run: bool,
     batch_size: usize,
+    /// Flush workers writing to Redis in parallel.
+    concurrency: usize,
 }
 
 fn parse_args() -> Result<BackfillConfig, String> {
@@ -115,6 +119,7 @@ fn parse_args() -> Result<BackfillConfig, String> {
     let mut hours: Option<u64> = None;
     let mut dry_run = false;
     let batch_size = 5000;
+    let mut concurrency: usize = 4;
 
     let mut i = 1;
     while i < args.len() {
@@ -142,6 +147,16 @@ fn parse_args() -> Result<BackfillConfig, String> {
             }
             "--dry-run" => {
                 dry_run = true;
+            }
+            "--concurrency" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--concurrency requires a value".to_string());
+                }
+                concurrency = args[i].parse().map_err(|_| "Invalid --concurrency value")?;
+                if concurrency == 0 || concurrency > 64 {
+                    return Err("--concurrency must be between 1 and 64".to_string());
+                }
             }
             "--help" | "-h" => {
                 print_usage();
@@ -180,6 +195,7 @@ fn parse_args() -> Result<BackfillConfig, String> {
         end_cursor: end,
         dry_run,
         batch_size,
+        concurrency,
     })
 }
 
@@ -197,6 +213,7 @@ OPTIONS:
     --start <MICROS>  Start timestamp in microseconds
     --end <MICROS>    End timestamp in microseconds (default: now)
     --dry-run         Count events without writing to Redis
+    --concurrency <N> Parallel Redis flush workers (default: 4)
     -h, --help        Show this help message
 
 EXAMPLES:
@@ -250,151 +267,313 @@ impl BackfillRunner {
         }
     }
 
-    async fn run(&self) -> anyhow::Result<()> {
+    /// Read the window from Jetstream and write it with `concurrency` flush workers.
+    ///
+    /// Reading and writing are decoupled on purpose. A flush takes seconds (14s per 5,000 likes
+    /// against the lens Valkey on 2026-11-30), and a replaying Jetstream host resets a socket that
+    /// is not being read. The old loop flushed inline, lost the connection after one batch, and
+    /// then reported "Backfill complete" with exit 0. Now:
+    ///   * flushes run on worker tasks fed by a small bounded channel;
+    ///   * when the channel is full the reader closes the socket itself, waits for room, and
+    ///     reconnects from the last event it accepted;
+    ///   * any other disconnect resumes the same way;
+    ///   * the run only succeeds if the end cursor was reached and every batch was written.
+    async fn run(self: Arc<Self>) -> anyhow::Result<()> {
         let start_time = Instant::now();
+        let start_cursor = self.backfill_config.start_cursor;
+        let end_cursor = self.backfill_config.end_cursor;
+        let batch_size = self.backfill_config.batch_size;
+        let concurrency = self.backfill_config.concurrency.max(1);
+        let dry_run = self.backfill_config.dry_run;
 
         info!(
-            start = %micros_to_datetime(self.backfill_config.start_cursor),
-            end = %micros_to_datetime(self.backfill_config.end_cursor),
-            dry_run = self.backfill_config.dry_run,
+            start = %micros_to_datetime(start_cursor),
+            end = %micros_to_datetime(end_cursor),
+            dry_run,
+            concurrency,
             "Starting backfill"
         );
 
-        // Build connection URL with start cursor
-        let url = format!(
-            "{}?wantedCollections=app.bsky.feed.like&cursor={}",
-            self.config.jetstream_url, self.backfill_config.start_cursor
-        );
+        let total_events = Arc::new(AtomicU64::new(0));
+        let total_batches = Arc::new(AtomicU64::new(0));
 
-        info!(url = %url, "Connecting to Jetstream");
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<LikeEvent>>(concurrency);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let mut workers = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let runner = self.clone();
+            let rx = rx.clone();
+            let total_events = total_events.clone();
+            let total_batches = total_batches.clone();
+            workers.push(tokio::spawn(async move {
+                let mut ttl_refresh_times: HashMap<String, Instant> = HashMap::new();
+                loop {
+                    let next = { rx.lock().await.recv().await };
+                    let Some(events) = next else { break };
+                    let count = events.len() as u64;
+                    let last_ts = events.last().map(|e| e.timestamp).unwrap_or(start_cursor);
+                    if !dry_run {
+                        runner
+                            .flush_with_retry(events, &mut ttl_refresh_times)
+                            .await?;
+                    }
+                    let events_done = total_events.fetch_add(count, Ordering::Relaxed) + count;
+                    let batches_done = total_batches.fetch_add(1, Ordering::Relaxed) + 1;
+                    let progress_pct = ((last_ts - start_cursor) as f64
+                        / (end_cursor - start_cursor) as f64
+                        * 100.0) as u32;
+                    info!(
+                        batches = batches_done,
+                        events = events_done,
+                        progress = %format!("{}%", progress_pct),
+                        cursor = %micros_to_datetime(last_ts),
+                        "Progress"
+                    );
+                }
+                anyhow::Ok(())
+            }));
+        }
 
-        let (ws_stream, _) = connect_async(&url).await?;
-        info!("Connected to Jetstream");
-
-        let (_write, mut read) = ws_stream.split();
-
-        let mut batch: Vec<LikeEvent> = Vec::with_capacity(self.backfill_config.batch_size);
-        let mut total_events = 0u64;
-        let mut total_batches = 0u64;
-        #[allow(unused_assignments)]
-        let mut current_timestamp: i64 = self.backfill_config.start_cursor;
-        let mut ttl_refresh_times: HashMap<String, Instant> = HashMap::new();
-
+        const MAX_CONSECUTIVE_FAILURES: u32 = 30;
         let read_timeout = Duration::from_secs(30);
         let stale_timeout = Duration::from_secs(60);
-        let mut last_event_time = Instant::now();
 
-        loop {
-            // Check for stale connection
-            if last_event_time.elapsed() > stale_timeout {
-                warn!("Connection appears stale, reconnecting...");
+        // Resume point: time_us of the last event accepted. Jetstream replays from the cursor
+        // inclusively, so anything at or before it is skipped after a reconnect.
+        let mut cursor: i64 = start_cursor;
+        let mut batch: Vec<LikeEvent> = Vec::with_capacity(batch_size);
+        let mut consecutive_failures = 0u32;
+        let mut reconnects = 0u64;
+        let mut first_event_seen = false;
+        let mut reached_end = false;
+        let mut writers_gone = false;
+
+        while !reached_end && !writers_gone {
+            if workers.iter().any(|w| w.is_finished()) {
+                // A worker only finishes early on a write error; stop and report it below.
                 break;
             }
 
-            let result = tokio::time::timeout(read_timeout, read.next()).await;
+            let url = format!(
+                "{}?wantedCollections=app.bsky.feed.like&cursor={}",
+                self.config.jetstream_url, cursor
+            );
+            info!(url = %url, reconnects, "Connecting to Jetstream");
 
-            match result {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    last_event_time = Instant::now();
+            let mut blocked: Option<Vec<LikeEvent>> = None;
+            let mut failed = false;
 
-                    if let Some(event) = parse_like_event(&text) {
-                        if !should_process_like_event(
-                            &event.user_did,
-                            &event.post_uri,
-                            self.config.exclusion_dids.as_ref(),
-                        ) {
-                            continue;
-                        }
-                        // Check if we've reached the end
-                        if event.timestamp >= self.backfill_config.end_cursor {
-                            info!(
-                                timestamp = %micros_to_datetime(event.timestamp),
-                                "Reached end cursor, flushing final batch"
-                            );
+            match tokio::time::timeout(Duration::from_secs(30), connect_async(&url)).await {
+                Ok(Ok((ws_stream, _))) => {
+                    let (_write, mut read) = ws_stream.split();
+                    let mut last_event_time = Instant::now();
 
-                            // Flush remaining batch
-                            if !batch.is_empty() {
-                                if self.backfill_config.dry_run {
-                                    total_events += batch.len() as u64;
-                                } else {
-                                    self.flush_batch(&mut batch, &mut ttl_refresh_times).await?;
-                                    total_events += batch.len() as u64;
-                                }
-                                total_batches += 1;
-                            }
-
+                    loop {
+                        if last_event_time.elapsed() > stale_timeout {
+                            warn!("Connection appears stale, reconnecting");
+                            failed = true;
                             break;
                         }
 
-                        current_timestamp = event.timestamp;
-                        batch.push(event);
+                        match tokio::time::timeout(read_timeout, read.next()).await {
+                            Ok(Some(Ok(Message::Text(text)))) => {
+                                last_event_time = Instant::now();
+                                consecutive_failures = 0;
 
-                        // Flush when batch is full
-                        if batch.len() >= self.backfill_config.batch_size {
-                            if self.backfill_config.dry_run {
-                                total_events += batch.len() as u64;
-                                batch.clear();
-                            } else {
-                                let batch_len = batch.len();
-                                self.flush_batch(&mut batch, &mut ttl_refresh_times).await?;
-                                total_events += batch_len as u64;
+                                let Some(event) = parse_like_event(&text) else {
+                                    continue;
+                                };
+                                if event.timestamp <= cursor {
+                                    continue;
+                                }
+                                if !first_event_seen {
+                                    first_event_seen = true;
+                                    // A cursor older than Jetstream's retention is not an error
+                                    // upstream: it silently starts later. Refuse to "succeed".
+                                    if event.timestamp - start_cursor > 120 * 1_000_000 {
+                                        anyhow::bail!(
+                                            "first event is {} but --start was {}: the window \
+                                             starts before this Jetstream host's retention",
+                                            micros_to_datetime(event.timestamp),
+                                            micros_to_datetime(start_cursor)
+                                        );
+                                    }
+                                }
+                                if event.timestamp >= end_cursor {
+                                    info!(
+                                        timestamp = %micros_to_datetime(event.timestamp),
+                                        "Reached end cursor"
+                                    );
+                                    reached_end = true;
+                                    break;
+                                }
+                                cursor = event.timestamp;
+
+                                if !should_process_like_event(
+                                    &event.user_did,
+                                    &event.post_uri,
+                                    self.config.exclusion_dids.as_ref(),
+                                ) {
+                                    continue;
+                                }
+                                batch.push(event);
+
+                                if batch.len() >= batch_size {
+                                    let full = std::mem::replace(
+                                        &mut batch,
+                                        Vec::with_capacity(batch_size),
+                                    );
+                                    match tx.try_send(full) {
+                                        Ok(()) => {}
+                                        Err(TrySendError::Full(full)) => {
+                                            // Writers are behind. Hang up ourselves instead of
+                                            // sitting on an unread socket until the server
+                                            // resets it; resume from `cursor` once there is room.
+                                            blocked = Some(full);
+                                            break;
+                                        }
+                                        Err(TrySendError::Closed(_)) => {
+                                            writers_gone = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
-                            total_batches += 1;
-
-                            // Progress update
-                            let progress_pct =
-                                ((current_timestamp - self.backfill_config.start_cursor) as f64
-                                    / (self.backfill_config.end_cursor
-                                        - self.backfill_config.start_cursor)
-                                        as f64
-                                    * 100.0) as u32;
-
-                            info!(
-                                batches = total_batches,
-                                events = total_events,
-                                progress = %format!("{}%", progress_pct),
-                                cursor = %micros_to_datetime(current_timestamp),
-                                "Progress"
-                            );
+                            Ok(Some(Ok(Message::Close(_)))) => {
+                                info!("WebSocket closed by server");
+                                failed = true;
+                                break;
+                            }
+                            Ok(Some(Ok(_))) => {
+                                // Ping (pong is automatic) and other frames
+                            }
+                            Ok(Some(Err(e))) => {
+                                warn!(error = %e, "WebSocket error, will resume from cursor");
+                                failed = true;
+                                break;
+                            }
+                            Ok(None) => {
+                                info!("WebSocket stream ended");
+                                failed = true;
+                                break;
+                            }
+                            Err(_) => {
+                                // Read timeout - loop to re-check staleness
+                                continue;
+                            }
                         }
                     }
+                    // `read` (and the socket) drop here, before any wait below.
                 }
-                Ok(Some(Ok(Message::Close(_)))) => {
-                    info!("WebSocket closed by server");
-                    break;
-                }
-                Ok(Some(Ok(Message::Ping(_)))) => {
-                    // Pong handled automatically
-                }
-                Ok(Some(Ok(_))) => {
-                    // Other message types, skip
-                }
-                Ok(Some(Err(e))) => {
-                    error!(error = %e, "WebSocket error");
-                    break;
-                }
-                Ok(None) => {
-                    info!("WebSocket stream ended");
-                    break;
+                Ok(Err(e)) => {
+                    warn!(error = %e, "Failed to connect to Jetstream");
+                    failed = true;
                 }
                 Err(_) => {
-                    // Timeout - continue and check stale
-                    continue;
+                    warn!("Timed out connecting to Jetstream");
+                    failed = true;
                 }
+            }
+
+            if let Some(full) = blocked {
+                if tx.send(full).await.is_err() {
+                    writers_gone = true;
+                }
+            }
+
+            if reached_end || writers_gone {
+                break;
+            }
+
+            reconnects += 1;
+            if failed {
+                consecutive_failures += 1;
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                    error!(
+                        cursor,
+                        "Giving up after repeated Jetstream failures; rerun with --start {}",
+                        cursor
+                    );
+                    break;
+                }
+                let delay = Duration::from_secs(u64::from(consecutive_failures.min(6)) * 5 - 4);
+                tokio::time::sleep(delay).await;
+            }
+        }
+
+        if reached_end && !batch.is_empty() && tx.send(batch).await.is_err() {
+            writers_gone = true;
+        }
+        drop(tx);
+
+        let mut worker_error: Option<anyhow::Error> = None;
+        for worker in workers {
+            match worker.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => worker_error = Some(e),
+                Err(e) => worker_error = Some(anyhow::anyhow!("flush worker panicked: {e}")),
             }
         }
 
         let elapsed = start_time.elapsed();
+        let events = total_events.load(Ordering::Relaxed);
+        let batches = total_batches.load(Ordering::Relaxed);
+
+        if let Some(e) = worker_error {
+            error!(error = %e, events, batches, "Backfill FAILED: a batch could not be written");
+            return Err(e);
+        }
+        if !reached_end || writers_gone {
+            anyhow::bail!(
+                "backfill stopped at {} ({}), before the end cursor; rerun with --start {}",
+                micros_to_datetime(cursor),
+                cursor,
+                cursor
+            );
+        }
 
         info!(
-            total_events = total_events,
-            total_batches = total_batches,
+            total_events = events,
+            total_batches = batches,
+            reconnects,
             elapsed_secs = elapsed.as_secs(),
-            dry_run = self.backfill_config.dry_run,
+            dry_run,
             "Backfill complete"
         );
 
+        // NOTE: We intentionally do NOT update cursor:jetstream here
+        // This allows the backfill to run alongside the live streamer
+
         Ok(())
+    }
+
+    /// `flush_batch` with a few retries; the batch is only given up on after three failures.
+    async fn flush_with_retry(
+        &self,
+        events: Vec<LikeEvent>,
+        ttl_refresh_times: &mut HashMap<String, Instant>,
+    ) -> anyhow::Result<()> {
+        let first = events.first().map(|e| e.timestamp).unwrap_or(0);
+        let last = events.last().map(|e| e.timestamp).unwrap_or(0);
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let mut batch = events.clone();
+            match self.flush_batch(&mut batch, ttl_refresh_times).await {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < 3 => {
+                    warn!(error = %e, attempt, "Flush failed, retrying");
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                }
+                Err(e) => {
+                    return Err(e.context(format!(
+                        "batch {}..{} ({first}..{last}) was not written",
+                        micros_to_datetime(first),
+                        micros_to_datetime(last)
+                    )));
+                }
+            }
+        }
     }
 
     /// Flush a batch of likes to Redis.
@@ -751,7 +930,12 @@ async fn main() -> anyhow::Result<()> {
     let interner = Arc::new(UriInterner::new(redis.clone()));
 
     // Run backfill
-    let runner = BackfillRunner::new(redis, interner, Arc::new(config), backfill_config);
+    let runner = Arc::new(BackfillRunner::new(
+        redis,
+        interner,
+        Arc::new(config),
+        backfill_config,
+    ));
 
     runner.run().await?;
 

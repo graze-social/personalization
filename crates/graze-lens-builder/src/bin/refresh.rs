@@ -260,16 +260,24 @@ const READ_SLACK_SECONDS: i64 = 30;
 /// path) resets it again. So a blob nobody read has been idle exactly as long
 /// as it has existed, and one that was read has been idle for less.
 ///
-/// Every doubtful case answers `true`: no TTL at all, more TTL left than the
-/// builder would have set (a different `LENS_SET_TTL_SECONDS` on the builder),
-/// or no idle time to go on. Being wrong that way costs one rebuild; being
-/// wrong the other way leaves an active reader's lens to go stale.
+/// A blob with more TTL left than `set_ttl` was written under a longer TTL —
+/// the state every blob is in right after `LENS_SET_TTL_SECONDS` is lowered —
+/// and its age cannot be read off the TTL. It is refreshed unless it has been
+/// idle for longer than a whole `set_ttl`: under the current TTL a blob left
+/// alone that long would already be gone, so it is not one to keep alive.
+///
+/// Every other doubtful case answers `true`: no TTL at all, or no idle time to
+/// go on. Being wrong that way costs one rebuild; being wrong the other way
+/// leaves an active reader's lens to go stale.
 fn read_since_build(ttl: Option<i64>, idle: Option<i64>, set_ttl: i64) -> bool {
     let (Some(ttl), Some(idle)) = (ttl, idle) else {
         return true;
     };
-    if ttl < 0 || ttl > set_ttl || idle < 0 {
+    if ttl < 0 || idle < 0 {
         return true;
+    }
+    if ttl > set_ttl {
+        return idle <= set_ttl;
     }
     let age = set_ttl - ttl;
     idle + READ_SLACK_SECONDS < age
@@ -308,6 +316,25 @@ mod tests {
     use super::*;
 
     const WEEK: i64 = 604_800;
+
+    #[test]
+    fn a_blob_written_under_a_longer_ttl_is_judged_by_idle_time_alone() {
+        const TWO_DAYS: i64 = 172_800;
+        // Written with a 7-day TTL a day ago, TTL since lowered to 2 days.
+        // Its age is unknowable, so it is refreshed...
+        assert!(read_since_build(
+            Some(WEEK - 86_400),
+            Some(86_400),
+            TWO_DAYS
+        ));
+        assert!(read_since_build(Some(WEEK - 86_400), Some(600), TWO_DAYS));
+        // ...unless nobody has touched it for longer than the new TTL.
+        assert!(!read_since_build(
+            Some(WEEK - 259_200),
+            Some(259_200),
+            TWO_DAYS
+        ));
+    }
 
     #[test]
     fn an_unread_blob_has_been_idle_as_long_as_it_has_existed() {

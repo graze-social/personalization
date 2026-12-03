@@ -71,6 +71,12 @@ spec:
             # config documents a host that was ~6.8h behind).
             - name: LENS_JETSTREAM_URL
               value: "wss://jetstream.us-east.bsky.network/subscribe"
+            # Life extension applied to a set on each delta. Keep equal to
+            # LENS_SET_TTL_SECONDS in lens-builder-deployment.yaml; unset, the
+            # code default is 7 days and every delta would stretch a set back
+            # past the builder's TTL.
+            - name: LENS_SET_TTL_SECONDS
+              value: "172800"
             - name: LENS_FOLD_BATCH_SIZE
               value: "5000"
             - name: LENS_FOLD_BATCH_INTERVAL_MS

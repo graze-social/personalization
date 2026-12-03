@@ -1,6 +1,6 @@
 # graze-lens-refresh — nightly re-enqueue of every published lens facet.
 #
-# Blobs build on demand and live for 7 days, which is right for `follows`
+# Blobs build on demand and live for 2 days, which is right for `follows`
 # (deltas keep it live) and wrong for time-shaped facets: `velocity` claims
 # "what my network discovered this week" and would serve week-old "this week"
 # until its TTL lapsed. This re-enqueues only facets that already exist, so the
@@ -64,7 +64,7 @@ spec:
                 # reads a blob's age off its remaining TTL to tell whether it was
                 # read since it was built; unread blobs are not refreshed.
                 - name: LENS_SET_TTL_SECONDS
-                  value: "604800"
+                  value: "172800"
                 # ClickHouse workload user. Explicit env beats the CLICKHOUSE_USER /
                 # CLICKHOUSE_PASSWORD that envFrom app-secrets also supplies.
                 - name: CLICKHOUSE_USER

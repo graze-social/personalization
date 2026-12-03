@@ -81,14 +81,21 @@ spec:
                   fieldPath: metadata.name
             # M0 publishes into the personalization instance feeder-rs already
             # pools. M1 points this at the dedicated lens-valkey instead.
-            # 7 days. graze-lens-fold applies the follow stream to live sets and
-            # pushes this out on every delta, so it is a garbage-collection
-            # horizon for readers who stopped reading, not a freshness bound.
-            # It was 900s before deltas existed, which meant an active reader
-            # kept falling off the end of their own lens and briefly seeing an
-            # unfiltered feed while it rebuilt.
+            # 2 days. A garbage-collection horizon for readers who stopped
+            # reading, not a freshness bound: graze-lens-fold pushes it out on
+            # every delta and the nightly refresh re-arms every blob that was
+            # read. It was 7 days, which was the only thing keeping a blob alive
+            # when nothing asked for a missing one again. feeder-rs now requests
+            # any facet a plan is missing (feeder-rs#49, #50), so the long tail
+            # only held memory: on 2026-12-03 about three quarters of the
+            # ~200 KB follows2/popular/niche blobs had not been read since they
+            # were built, and the lens Valkey sat at maxmemory evicting the
+            # like graph and the author index. (It was 900s before deltas
+            # existed, which had active readers falling off their own lens.)
+            # Keep equal to LENS_SET_TTL_SECONDS in lens-refresh-cronjob.yaml
+            # and lens-fold-deployment.yaml.
             - name: LENS_SET_TTL_SECONDS
-              value: "604800"
+              value: "172800"
             # 20s, matching the code default. This was 60, which let a build
             # whose graph expansion had gone pathological hold a worker slot for
             # a full minute; 131 queries hit exactly that on 2026-09-29. A build

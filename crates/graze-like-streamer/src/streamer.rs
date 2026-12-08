@@ -3,6 +3,10 @@
 //! Connects to Bluesky Jetstream and processes like events to build
 //! the user-likes and post-likers graphs in Redis.
 //!
+//! When the host stops delivering, the streamer moves to the next one in
+//! `JETSTREAM_FALLBACK_URLS` (see [`crate::failover`]). With no fallbacks
+//! configured it reconnects to `JETSTREAM_URL` forever, as it always has.
+//!
 //! Optimizations:
 //! - Batched Redis writes using pipelines
 //! - LRU-cached DID hashing
@@ -22,11 +26,12 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::failover::{host_of, ConnectionOutcome, CursorProgress, HostFailover, ResumePlan};
 use graze_common::services::UriInterner;
 use graze_common::Result;
 use graze_common::{
     author_did_from_at_uri, date_from_timestamp, hash_did, should_process_like_event, ttl_for_date,
-    Keys, RedisClient,
+    GrazeError, Keys, RedisClient,
 };
 
 /// A like event from Jetstream.
@@ -64,6 +69,58 @@ struct JetstreamRecord {
 #[derive(Debug, Deserialize)]
 struct JetstreamSubject {
     uri: Option<String>,
+}
+
+/// Why a connection attempt returned an error.
+#[derive(Debug)]
+enum ConnectionError {
+    /// Jetstream refused or failed the connection (HTTP 503/504, DNS, TLS, ...).
+    Upstream(GrazeError),
+    /// Redis, or something else on our side, failed. Says nothing about the Jetstream host.
+    Local(GrazeError),
+}
+
+impl From<GrazeError> for ConnectionError {
+    /// Everything `?` propagates is ours (cursor reads, batch flushes). The one upstream error,
+    /// the WebSocket connect, is mapped by hand where it happens.
+    fn from(error: GrazeError) -> Self {
+        Self::Local(error)
+    }
+}
+
+impl std::fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Upstream(error) | Self::Local(error) => error.fmt(f),
+        }
+    }
+}
+
+/// What a finished connection says about the host it was on.
+///
+/// `None` when it says nothing: the connection made no progress, but because something on our
+/// side failed. Counting that against the host would rotate through every Jetstream instance
+/// whenever Redis is down.
+fn connection_outcome(
+    advanced: bool,
+    result: &std::result::Result<(), ConnectionError>,
+) -> Option<ConnectionOutcome> {
+    if advanced {
+        return Some(ConnectionOutcome::Progressed);
+    }
+    match result {
+        // Ended without an error: stale timeout, read timeout, close frame, or reset.
+        Ok(()) | Err(ConnectionError::Upstream(_)) => Some(ConnectionOutcome::Unproductive),
+        Err(ConnectionError::Local(_)) => None,
+    }
+}
+
+/// Microseconds since the Unix epoch, the unit of a Jetstream cursor.
+fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
 }
 
 /// Calculate backoff delay with jitter to prevent thundering herd.
@@ -122,8 +179,18 @@ impl LikeStreamer {
     ///
     /// Connects to Jetstream WebSocket and processes like events indefinitely.
     pub async fn run(&self) -> Result<()> {
+        let mut hosts = HostFailover::new(
+            self.config.jetstream_url.clone(),
+            self.config.jetstream_fallback_urls.clone(),
+            self.config.jetstream_failover_threshold,
+        );
+        let host_switch_rewind = Duration::from_secs(self.config.jetstream_failover_rewind_seconds);
+
         info!(
             jetstream_url = %self.config.jetstream_url,
+            hosts = ?hosts.urls().iter().map(|url| host_of(url)).collect::<Vec<_>>(),
+            failover_threshold = self.config.jetstream_failover_threshold,
+            failover_rewind_secs = host_switch_rewind.as_secs(),
             "Starting like streamer"
         );
 
@@ -132,9 +199,17 @@ impl LikeStreamer {
         let mut consecutive_failures: u32 = 0;
 
         loop {
-            match self.connect_and_stream().await {
+            let url = hosts.current_url().to_string();
+            let host = host_of(&url);
+            // The cursor is in the clock of the host that wrote it. On any other host, resume a
+            // little earlier so events that host stamped before the cursor are not skipped.
+            let rewind = hosts.cursor_needs_rewind().then_some(host_switch_rewind);
+            let mut progress = CursorProgress::default();
+
+            let result = self.connect_and_stream(&url, rewind, &mut progress).await;
+            match &result {
                 Ok(()) => {
-                    info!("Jetstream connection closed normally");
+                    info!(host, "Jetstream connection closed normally");
                     base_reconnect_delay = Duration::from_secs(1);
                     consecutive_failures = 0;
                 }
@@ -142,6 +217,7 @@ impl LikeStreamer {
                     consecutive_failures += 1;
                     error!(
                         error = %e,
+                        host,
                         consecutive_failures = consecutive_failures,
                         "Jetstream connection error"
                     );
@@ -157,8 +233,21 @@ impl LikeStreamer {
                 }
             }
 
+            if let Some(outcome) = connection_outcome(progress.advanced(), &result) {
+                if let Some(rotation) = hosts.record(outcome) {
+                    warn!(
+                        from_host = host_of(&rotation.from_url),
+                        to_host = host_of(&rotation.to_url),
+                        unproductive_connections = rotation.unproductive_connections,
+                        "Jetstream host is not delivering, rotating to the next host"
+                    );
+                }
+            }
+
             let delay = backoff_with_jitter(base_reconnect_delay, max_reconnect_delay);
             info!(
+                host = host_of(hosts.current_url()),
+                unproductive_connections = hosts.unproductive_connections(),
                 delay_ms = delay.as_millis() as u64,
                 base_delay_secs = base_reconnect_delay.as_secs(),
                 "Reconnecting to Jetstream"
@@ -167,24 +256,60 @@ impl LikeStreamer {
         }
     }
 
-    /// Connect to Jetstream and process messages.
-    async fn connect_and_stream(&self) -> Result<()> {
+    /// Connect to one Jetstream host and process messages until the connection ends.
+    ///
+    /// `rewind` moves the resume point back from the stored cursor; pass it when the cursor may
+    /// have been written from another host. `progress` is filled in as batches commit, and is
+    /// valid whether this returns `Ok` or `Err`.
+    async fn connect_and_stream(
+        &self,
+        jetstream_url: &str,
+        rewind: Option<Duration>,
+        progress: &mut CursorProgress,
+    ) -> std::result::Result<(), ConnectionError> {
+        let host = host_of(jetstream_url);
+
         // Get cursor position - check for pending cursor first (indicates incomplete batch)
-        let cursor = self.get_resume_cursor().await?;
+        let stored_cursor = self.get_resume_cursor().await?;
+        let resume = ResumePlan::new(stored_cursor.as_deref(), rewind);
+        *progress = CursorProgress::resuming(&resume);
 
         // Build connection URL
-        let mut url = format!(
-            "{}?wantedCollections=app.bsky.feed.like",
-            self.config.jetstream_url
-        );
-        if let Some(ref c) = cursor {
+        let mut url = format!("{}?wantedCollections=app.bsky.feed.like", jetstream_url);
+        if let Some(ref c) = resume.cursor {
             url.push_str(&format!("&cursor={}", c));
-            info!(cursor = c, "Resuming from cursor");
+            // cursor_age_secs is how far behind real time this resume starts. It is the only
+            // place a lagging streamer shows up, so it is logged on every resume.
+            info!(
+                cursor = c,
+                host,
+                cursor_age_secs = resume.cursor_age_secs(now_us()),
+                rewound_secs = resume.rewound_us / 1_000_000,
+                "Resuming from cursor"
+            );
         }
 
-        // Connect to WebSocket
-        let (ws_stream, _) = connect_async(&url).await?;
-        info!("Connected to Jetstream");
+        // Connect to WebSocket. The stale check below only starts once the handshake is done, so
+        // a host that accepts the TCP connection and never answers would hold the streamer here
+        // for good. Give the handshake the same allowance as a silent connection.
+        let connect_timeout = Duration::from_secs(self.config.jetstream_stale_timeout_seconds);
+        let (ws_stream, _) = match tokio::time::timeout(connect_timeout, connect_async(&url)).await
+        {
+            Ok(Ok(connected)) => connected,
+            Ok(Err(e)) => return Err(ConnectionError::Upstream(e.into())),
+            Err(_) => {
+                return Err(ConnectionError::Upstream(GrazeError::Io(
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "Jetstream connect timed out after {}s",
+                            connect_timeout.as_secs()
+                        ),
+                    ),
+                )))
+            }
+        };
+        info!(host, "Connected to Jetstream");
 
         let (_write, mut read) = ws_stream.split();
 
@@ -293,7 +418,8 @@ impl LikeStreamer {
 
                             // Flush if batch is full
                             if batch.len() >= self.config.like_batch_size {
-                                self.flush_batch(&mut batch, &mut ttl_refresh_times).await?;
+                                self.flush_batch(&mut batch, &mut ttl_refresh_times, progress)
+                                    .await?;
                                 last_flush = Instant::now();
                             }
                         }
@@ -310,13 +436,15 @@ impl LikeStreamer {
                     }
                     // Periodic flush
                     if !batch.is_empty() && last_flush.elapsed() >= batch_interval {
-                        self.flush_batch(&mut batch, &mut ttl_refresh_times).await?;
+                        self.flush_batch(&mut batch, &mut ttl_refresh_times, progress)
+                            .await?;
                         last_flush = Instant::now();
                     }
 
                     // Check for stale connection (no events for stale_timeout)
                     if last_event_time.elapsed() > stale_timeout {
                         warn!(
+                            host,
                             elapsed_secs = last_event_time.elapsed().as_secs(),
                             threshold_secs = stale_timeout.as_secs(),
                             "Connection appears stale, no events received"
@@ -336,7 +464,8 @@ impl LikeStreamer {
 
         // Flush remaining events
         if !batch.is_empty() {
-            self.flush_batch(&mut batch, &mut ttl_refresh_times).await?;
+            self.flush_batch(&mut batch, &mut ttl_refresh_times, progress)
+                .await?;
         }
 
         // Signal all tasks to shutdown gracefully
@@ -360,18 +489,24 @@ impl LikeStreamer {
     /// 2. Process the batch
     /// 3. Save committed cursor (latest timestamp) after success
     /// 4. Clear pending cursor
+    ///
+    /// `progress` records the committed cursor, and keeps both cursors from going below the
+    /// stored one while a rewound resume replays the seconds before it.
     async fn flush_batch(
         &self,
         batch: &mut Vec<LikeEvent>,
         ttl_refresh_times: &mut HashMap<String, Instant>,
+        progress: &mut CursorProgress,
     ) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
 
         let events: Vec<LikeEvent> = std::mem::take(batch);
-        let earliest_timestamp = events.iter().map(|e| e.timestamp).min().unwrap_or(0);
-        let latest_timestamp = events.iter().map(|e| e.timestamp).max().unwrap_or(0);
+        let earliest_timestamp =
+            progress.clamp(events.iter().map(|e| e.timestamp).min().unwrap_or(0));
+        let latest_timestamp =
+            progress.clamp(events.iter().map(|e| e.timestamp).max().unwrap_or(0));
 
         debug!(batch_size = events.len(), "Flushing like batch");
 
@@ -717,6 +852,7 @@ impl LikeStreamer {
                 86400 * 30,
             )
             .await?;
+        progress.record_commit(latest_timestamp);
 
         // Phase 3: Clear pending cursor to indicate successful completion
         // Ignore errors here - worst case we reprocess some events on restart
@@ -819,6 +955,65 @@ mod tests {
         let result = backoff_with_jitter(base, max);
         // Zero should return zero (no jitter range)
         assert_eq!(result, Duration::ZERO);
+    }
+
+    fn redis_down() -> GrazeError {
+        GrazeError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "redis is down",
+        ))
+    }
+
+    fn http_503() -> GrazeError {
+        GrazeError::Io(std::io::Error::other("HTTP error: 503 Service Unavailable"))
+    }
+
+    #[test]
+    fn test_connection_outcome_stale_without_progress_is_unproductive() {
+        // A stale timeout, a read timeout and a reset all end the connection with Ok(()).
+        assert_eq!(
+            connection_outcome(false, &Ok(())),
+            Some(ConnectionOutcome::Unproductive)
+        );
+    }
+
+    #[test]
+    fn test_connection_outcome_connect_error_is_unproductive() {
+        assert_eq!(
+            connection_outcome(false, &Err(ConnectionError::Upstream(http_503()))),
+            Some(ConnectionOutcome::Unproductive)
+        );
+    }
+
+    #[test]
+    fn test_connection_outcome_local_failure_is_not_held_against_the_host() {
+        assert_eq!(
+            connection_outcome(false, &Err(ConnectionError::Local(redis_down()))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_connection_outcome_progress_wins_however_the_connection_ended() {
+        for result in [
+            Ok(()),
+            Err(ConnectionError::Upstream(http_503())),
+            Err(ConnectionError::Local(redis_down())),
+        ] {
+            assert_eq!(
+                connection_outcome(true, &result),
+                Some(ConnectionOutcome::Progressed)
+            );
+        }
+    }
+
+    #[test]
+    fn test_graze_errors_default_to_local() {
+        // `?` on a Redis call must never count against the Jetstream host.
+        assert!(matches!(
+            ConnectionError::from(redis_down()),
+            ConnectionError::Local(_)
+        ));
     }
 
     #[test]

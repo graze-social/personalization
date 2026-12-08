@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         redis_url = %redact_url(&config.redis_url),
         redis_pool_size = config.redis_pool_size,
         jetstream_url = %config.jetstream_url,
+        jetstream_fallback_urls = ?config.jetstream_fallback_urls,
         cleanup_worker_enabled = config.cleanup_worker_enabled,
         cleanup_interval_hours = config.cleanup_interval_hours,
         like_ttl_days = config.like_ttl_days,

@@ -135,6 +135,7 @@ Key environment variables:
 - `CLICKHOUSE_PORT` - ClickHouse port (default: 8123)
 - `CLICKHOUSE_DATABASE` - ClickHouse database name
 - `JETSTREAM_URL` - Jetstream WebSocket URL
+- `JETSTREAM_FALLBACK_URLS` - Comma-separated Jetstream URLs the like streamer fails over to when `JETSTREAM_URL` stops delivering (default: none, no failover)
 - `FEED_GENERATOR_DID` - Service DID for ATProto
 
 ## Docker

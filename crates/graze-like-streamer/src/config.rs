@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use graze_common::{exclusion_set_from_env_opt, RedisConfig};
 
+use crate::failover::parse_fallback_urls;
+
 /// Application settings loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -22,6 +24,13 @@ pub struct Config {
     // Jetstream Configuration
     // ═══════════════════════════════════════════════════════════════════════════════
     pub jetstream_url: String,
+    /// Hosts to fail over to, in order, when `jetstream_url` stops delivering. Empty by default,
+    /// which keeps the streamer on `jetstream_url` whatever happens.
+    pub jetstream_fallback_urls: Vec<String>,
+    /// Connections in a row that end without the cursor moving before trying the next host.
+    pub jetstream_failover_threshold: u32,
+    /// How far to move the cursor back when resuming on a different host.
+    pub jetstream_failover_rewind_seconds: u64,
     pub jetstream_read_timeout_seconds: u64,
     pub jetstream_stale_timeout_seconds: u64,
 
@@ -74,6 +83,19 @@ pub struct Config {
 impl Config {
     /// Load configuration from environment variables.
     pub fn from_env() -> Self {
+        let jetstream_url = default_env(
+            "JETSTREAM_URL",
+            "wss://jetstream2.us-west.bsky.network/subscribe",
+        );
+        let (jetstream_fallback_urls, rejected_fallback_urls) =
+            parse_fallback_urls(&default_env("JETSTREAM_FALLBACK_URLS", ""), &jetstream_url);
+        if !rejected_fallback_urls.is_empty() {
+            tracing::warn!(
+                rejected = ?rejected_fallback_urls,
+                "Ignoring JETSTREAM_FALLBACK_URLS entries that are not ws:// or wss:// URLs with a host"
+            );
+        }
+
         Self {
             // Redis
             redis_url: default_env("REDIS_URL", "redis://localhost:6379"),
@@ -82,9 +104,12 @@ impl Config {
             redis_connect_initial_delay_ms: parse_u64_env("REDIS_CONNECT_INITIAL_DELAY_MS", 500),
 
             // Jetstream
-            jetstream_url: default_env(
-                "JETSTREAM_URL",
-                "wss://jetstream2.us-west.bsky.network/subscribe",
+            jetstream_url,
+            jetstream_fallback_urls,
+            jetstream_failover_threshold: parse_u32_env("JETSTREAM_FAILOVER_THRESHOLD", 3),
+            jetstream_failover_rewind_seconds: parse_u64_env(
+                "JETSTREAM_FAILOVER_REWIND_SECONDS",
+                5,
             ),
             jetstream_read_timeout_seconds: parse_u64_env("JETSTREAM_READ_TIMEOUT_SECONDS", 45),
             jetstream_stale_timeout_seconds: parse_u64_env("JETSTREAM_STALE_TIMEOUT_SECONDS", 60),

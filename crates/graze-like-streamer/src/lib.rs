@@ -6,6 +6,7 @@
 pub mod bot_filter;
 pub mod cleanup;
 pub mod config;
+pub mod failover;
 pub mod metrics;
 pub mod streamer;
 
